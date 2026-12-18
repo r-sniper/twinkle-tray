@@ -14,7 +14,7 @@ const names = [
     'scheduleWindowsBrightnessSave', 'cancelWindowsBrightnessSave', 'waitingForDisplayRestore', 'finishDisplayWake',
     'handleMetricsChange', 'handleMonitorChange', 'idleCheckLong', 'startIdleCheckShort', 'idleCheckShort', 'getIdleSettingValue',
     'usesWindowsBrightness', 'withoutWindowsBrightness', 'usesGammaSlider', 'canUseGammaRamp', 'usesExtendedMinimum',
-    'updateBrightness', 'normalizeBrightness', 'applyLinkedFeatures'
+    'updateBrightness', 'normalizeBrightness', 'applyLinkedFeatures', 'setRecentlyInteracted'
 ]
 const functions = ast.program.body.filter(n => n.type === 'FunctionDeclaration' && names.includes(n.id.name))
 const saveState = ast.program.body.filter(n => n.type === 'VariableDeclaration'
@@ -365,6 +365,23 @@ test('a hardware refresh taking over a wake releases the panel for later saves',
     brightness(70)
     await advance(3000)
     assert.equal(saves.at(-1).panel.brightness, 70)
+})
+
+test('a Twinkle Tray slider edit during wake becomes the restore target even after interaction expires', async t => {
+    const { state, powerCycle, brightness, advance, writes, saves } = setup(t)
+    powerCycle()
+    await advance(1000)
+    state.setRecentlyInteracted(true)
+    state.updateBrightness('panel', 75)
+    await advance(600)
+    brightness(100)
+    await advance(2399)
+    assert.deepEqual(saves, [])
+    await advance(1)
+    assert.equal(saves[0].panel.brightness, 75)
+    await advance(3000)
+    assert.equal(state.hasRecentlyInteracted, false)
+    assert.deepEqual(writes, [['panel', 75], ['panel', 75], ['external', 40]])
 })
 
 test('saving an external edit during wake preserves the panel restore target', async t => {

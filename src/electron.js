@@ -3537,6 +3537,10 @@ function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness
       ignoreBrightnessEvent = true // Don't listen for Windows brightness events
       monitor.brightness = level
       monitor.brightnessRaw = normalized
+      // Keep the app's target even if Windows reports a reset before the save.
+      if (displayWasOff && !userIdleDimmed) {
+        lastKnownDisplays = getKnownDisplays({ [monitor.key]: monitor })
+      }
       if (!skipHardware) {
         monitorsThread.send({
           type: "brightness",
