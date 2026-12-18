@@ -1754,6 +1754,15 @@ async function updateKnownDisplays(force = false, immediate = false) {
 
 }
 
+// Gamma and SDR sliders on an internal panel still belong to Twinkle Tray.
+function withoutWindowsBrightness(displays) {
+  return Object.fromEntries(Object.entries(displays).filter(([key, saved]) => {
+    const monitor = monitors[key] || saved
+    return monitor.type !== "wmi" || usesGammaSlider(monitor)
+      || (monitor.hdr === "active" && settings.sdrAsMainSliderDisplays?.[monitor.key])
+  }))
+}
+
 // Get known displays from file, along with current displays
 function getKnownDisplays(useCurrentMonitors) {
   let known
@@ -1772,19 +1781,27 @@ function getKnownDisplays(useCurrentMonitors) {
 
   // Merge with existing displays
   if (useCurrentMonitors) {
-    known = Object.assign(known, JSON.parse(JSON.stringify(monitors)))
+    // A pending save or idle snapshot can run while Windows has dimmed the
+    // panel. The brightness notification can arrive before the dim event.
+    const current = isWindowsUserIdle || sessionDisplayState !== 1 ? withoutWindowsBrightness(monitors) : monitors
+    known = Object.assign(known, JSON.parse(JSON.stringify(current)))
   }
 
   return known
 }
 
 // Look up all known displays and re-apply last brightness
-function setKnownBrightness(useCurrentMonitors = false, useTransition = false, transitionSpeed = 1) {
+function setKnownBrightness({
+  useCurrentMonitors = false,
+  preserveWindowsBrightness = false,
+  useTransition = false,
+  transitionSpeed = 1
+} = {}) {
 
-  console.log(`\x1b[36mSetting brightness for known displays\x1b[0m`, useCurrentMonitors, useTransition, transitionSpeed)
+  console.log(`\x1b[36mSetting brightness for known displays\x1b[0m`, { useCurrentMonitors, preserveWindowsBrightness, useTransition, transitionSpeed })
 
   const known = getKnownDisplays(useCurrentMonitors)
-  applyProfile(known, useTransition, transitionSpeed)
+  applyProfile(preserveWindowsBrightness ? withoutWindowsBrightness(known) : known, useTransition, transitionSpeed)
 
   // Brightness alone won't restore a ramp that an event cleared, since the
   // tracked level still matches what we last set.
@@ -4083,12 +4100,17 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
       console.log(`Event: ${setting.name || setting.guid} (${setting.data})`)
     }
 
-    if(setting.name === "GUID_SESSION_USER_PRESENCE") {
+    if(setting.name === "GUID_SESSION_DISPLAY_STATUS") {
+      // Windows can report the display on again before reporting user input.
+      sessionDisplayState = setting.data
+      if(sessionDisplayState === 0) displayWasOff = true
+    } else if(setting.name === "GUID_SESSION_USER_PRESENCE") {
       if(!settings.useGuidPresenceEvent) return false;
       if(setting.data === 2) {
         // Idle
         if(!isWindowsUserIdle) {
-          console.log("Displays have gone to sleep.")
+          console.log("Windows session inactive.")
+          displayWasOff = sessionDisplayState === 0
 
           // If we were about to do a hardware event, stop.
           if (handleChangeTimeout1) clearTimeout(handleChangeTimeout1);
@@ -4100,10 +4122,10 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
         // Active
         if(isWindowsUserIdle) {
           isWindowsUserIdle = false
-          console.log("Displays have woken up.")
+          console.log("Windows session active.")
           if(monitorThreadStartDeferred) startMonitorThread();
           recentlyWokeUp = true
-          handleMetricsChange("GUID_SESSION_USER_PRESENCE")
+          handleMetricsChange(displayWasOff ? "GUID_SESSION_DISPLAY_STATUS" : "GUID_SESSION_USER_PRESENCE")
           if(!resumeRecoveryInProgress) clearRecentlyWokeUpLater()
         }
       }
@@ -5515,13 +5537,7 @@ function handleMonitorChange(t, e, d) {
 
     // During startup grace period, use current monitor brightness instead of saved profile
     // This prevents overwriting brightness that was manually set before shutdown
-    if (!settings.disableAutoApply) {
-      if (isStartupGracePeriod) {
-        setKnownBrightness(true); // useCurrentMonitors = true to preserve current brightness
-      } else {
-        setKnownBrightness();
-      }
-    }
+    if (!settings.disableAutoApply) setKnownBrightness({ useCurrentMonitors: isStartupGracePeriod })
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments
 
     // If displays not shown, refresh mainWindow
@@ -5656,11 +5672,12 @@ function handleMetricsChange(type) {
     // During startup grace period, use current monitor brightness instead of saved profile
     // This prevents overwriting brightness that was manually set before shutdown
     if (!settings.disableAutoApply && !hasRecentlyInteracted) {
-      if (isStartupGracePeriod) {
-        setKnownBrightness(true); // useCurrentMonitors = true to preserve current brightness
-      } else {
-        setKnownBrightness();
-      }
+      // User input can resume without a display power cycle. Windows already
+      // controls the panel backlight, but external displays still need a restore.
+      setKnownBrightness({
+        useCurrentMonitors: isStartupGracePeriod,
+        preserveWindowsBrightness: type === "GUID_SESSION_USER_PRESENCE"
+      })
     }
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments
 
@@ -5726,6 +5743,8 @@ let userCheckingForActiveInterval = false // Check if came back
 let userIdleDimmed = false
 let idleMonitorBlock
 let isWindowsUserIdle = false // Idle detection as defined by Windows
+let sessionDisplayState = 1 // GUID_SESSION_DISPLAY_STATUS: 0 off, 1 on, 2 dimmed
+let displayWasOff = false
 
 let idleMonitor = setInterval(idleCheckLong, 5000)
 let notIdleMonitor
@@ -5734,8 +5753,9 @@ let lastIdleTime = 0
 let preIdleMonitors = {}
 
 function getIdleSettingValue() {
-  const detectIdleTime = (parseInt(settings.detectIdleTimeSeconds) + (settings.detectIdleTimeMinutes * 60))
-  return detectIdleTime
+  // Without app dimming, both polling intervals use the same snapshot threshold.
+  if (!settings.detectIdleTimeEnabled) return 180
+  return parseInt(settings.detectIdleTimeSeconds) + (settings.detectIdleTimeMinutes * 60)
 }
 
 function idleCheckLong() {
@@ -5743,7 +5763,7 @@ function idleCheckLong() {
   //if(powerMonitor.onBatteryPower) return false;
   const idleTime = powerMonitor.getSystemIdleTime()
   lastIdleTime = idleTime
-  if (idleTime >= (settings.detectIdleTimeEnabled ? getIdleSettingValue() : 180) && !notIdleMonitor) {
+  if (idleTime >= getIdleSettingValue() && !notIdleMonitor) {
     startIdleCheckShort()
   }
 }
@@ -5813,17 +5833,19 @@ function idleCheckShort() {
       console.log(`\x1b[36mUser no longer idle after ${lastIdleTime} seconds.\x1b[0m`)
       clearInterval(notIdleMonitor)
       notIdleMonitor = false
+      // Both passes should undo our own dimming, even after the idle flag resets.
+      const restoreOptions = { preserveWindowsBrightness: !userIdleDimmed }
 
       // Different behavior depending on if idle dimming is on
       if (settings.detectIdleTimeEnabled) {
         // Always restore when dimmed
         const block = blockBadDisplays("idle:restore")
-        setKnownBrightness(false)
+        setKnownBrightness(restoreOptions)
         block.release()
       } else {
         // Not dimmed, try checking ToD first. sKB as backup.
         const foundEvent = applyCurrentAdjustmentEvent(true, true)
-        if (!foundEvent && !settings.disableAutoApply) setKnownBrightness(false);
+        if (!foundEvent && !settings.disableAutoApply) setKnownBrightness(restoreOptions)
       }
 
       idleMonitorBlock?.release?.()
@@ -5839,12 +5861,12 @@ function idleCheckShort() {
         // Similar logic to above
         if (settings.detectIdleTimeEnabled) {
           // Always restore when dimmed, then check ToD
-          setKnownBrightness(false)
+          setKnownBrightness(restoreOptions)
           applyCurrentAdjustmentEvent(true, false)
         } else {
           // Not dimmed, try checking ToD first. sKB as backup.
           const foundEvent = applyCurrentAdjustmentEvent(true, true)
-          if (!foundEvent && !settings.disableAutoApply) setKnownBrightness(false)
+          if (!foundEvent && !settings.disableAutoApply) setKnownBrightness(restoreOptions)
         }
 
         block.release()
