@@ -73,7 +73,9 @@ require("v8").setFlagsFromString('--expose_gc'); global.gc = require("vm").runIn
 // Remove window animations
 app.commandLine.appendSwitch('wm-window-animations-disabled');
 
+const KNOWN_DISPLAYS_SAVE_DELAY = 3000
 let updateKnownDisplaysTimeout
+let windowsBrightnessTimeout
 
 const monitorRules = require('./monitor-rules.json')
 const knownDDCBrightnessVCPs = monitorRules?.ddcBrightnessCodes
@@ -1720,51 +1722,68 @@ function shouldSkipDisplay(monitorOrHwid1, skipEventCheck = false) {
   return inRules
 }
 
-// Save all known displays to disk for future use
+function saveKnownDisplays(displays) {
+  try {
+    lastKnownDisplays = getKnownDisplays(displays)
+    fs.writeFileSync(knownDisplaysPath, JSON.stringify(lastKnownDisplays))
+    console.log(`\x1b[36mSaved known displays!\x1b[0m`)
+  } catch (e) {
+    console.error("Couldn't update known displays file.")
+  }
+}
+
 async function updateKnownDisplays(force = false, immediate = false) {
-
-  // Skip when idle
-  if (!force && isUserIdle) return false;
-
-  const doFunc = () => {
-    try {
-      // Get from file
-      let known = getKnownDisplays(true)
-
-      // Save to memory
-      lastKnownDisplays = known
-
-      // Write back to file
-      fs.writeFileSync(knownDisplaysPath, JSON.stringify(known))
-      console.log(`\x1b[36mSaved known displays!\x1b[0m`)
-    } catch (e) {
-      console.error("Couldn't update known displays file.")
-    }
-  }
-
-  // Reset timeout
-  if (updateKnownDisplaysTimeout) clearTimeout(updateKnownDisplaysTimeout);
-
+  if (!force && isUserIdle) return false
+  clearTimeout(updateKnownDisplaysTimeout)
   if (immediate) {
-    doFunc()
+    // An explicit pre-profile or pre-idle snapshot takes over the pending save.
+    cancelWindowsBrightnessSave()
+    saveKnownDisplays(monitors)
   } else {
-    // Wait a moment
-    updateKnownDisplaysTimeout = setTimeout(doFunc, 3000)
+    updateKnownDisplaysTimeout = setTimeout(() => {
+      // Another display's timer can expire between a brightness event and the
+      // following dim notification. Leave the pending panel to its own timer.
+      saveKnownDisplays(windowsBrightnessTimeout ? withoutWindowsBrightness(monitors) : monitors)
+    }, KNOWN_DISPLAYS_SAVE_DELAY)
   }
+}
 
+function cancelWindowsBrightnessSave() {
+  clearTimeout(windowsBrightnessTimeout)
+  windowsBrightnessTimeout = null
+}
+
+// Windows reports both key presses and temporary dimming as brightness changes.
+// Keep this timer separate so cancelling a dim never cancels an external edit.
+function scheduleWindowsBrightnessSave(panels, level) {
+  cancelWindowsBrightnessSave()
+  if (!panels.length || isWindowsUserIdle || sessionDisplayState !== 1 || userIdleDimmed) return
+
+  windowsBrightnessTimeout = setTimeout(() => {
+    windowsBrightnessTimeout = null
+    const changed = {}
+    for (const [key, id] of panels) {
+      const monitor = monitors[key]
+      if (monitor?.id === id && usesWindowsBrightness(monitor) && monitor.brightnessRaw === level) {
+        changed[key] = monitor
+      }
+    }
+    if (Object.keys(changed).length) saveKnownDisplays(changed)
+  }, KNOWN_DISPLAYS_SAVE_DELAY)
 }
 
 // Gamma and SDR sliders on an internal panel still belong to Twinkle Tray.
+function usesWindowsBrightness(monitor) {
+  return monitor.type === "wmi" && !usesGammaSlider(monitor)
+    && !(monitor.hdr === "active" && settings.sdrAsMainSliderDisplays?.[monitor.key])
+}
+
 function withoutWindowsBrightness(displays) {
-  return Object.fromEntries(Object.entries(displays).filter(([key, saved]) => {
-    const monitor = monitors[key] || saved
-    return monitor.type !== "wmi" || usesGammaSlider(monitor)
-      || (monitor.hdr === "active" && settings.sdrAsMainSliderDisplays?.[monitor.key])
-  }))
+  return Object.fromEntries(Object.entries(displays).filter(([key, saved]) => !usesWindowsBrightness(monitors[key] || saved)))
 }
 
 // Get known displays from file, along with current displays
-function getKnownDisplays(useCurrentMonitors) {
+function getKnownDisplays(current) {
   let known
   if (!lastKnownDisplays) {
     try {
@@ -1780,10 +1799,12 @@ function getKnownDisplays(useCurrentMonitors) {
   }
 
   // Merge with existing displays
-  if (useCurrentMonitors) {
+  if (current) {
     // A pending save or idle snapshot can run while Windows has dimmed the
     // panel. The brightness notification can arrive before the dim event.
-    const current = isWindowsUserIdle || sessionDisplayState !== 1 ? withoutWindowsBrightness(monitors) : monitors
+    if (isWindowsUserIdle || sessionDisplayState !== 1) {
+      current = withoutWindowsBrightness(current)
+    }
     known = Object.assign(known, JSON.parse(JSON.stringify(current)))
   }
 
@@ -1800,7 +1821,7 @@ function setKnownBrightness({
 
   console.log(`\x1b[36mSetting brightness for known displays\x1b[0m`, { useCurrentMonitors, preserveWindowsBrightness, useTransition, transitionSpeed })
 
-  const known = getKnownDisplays(useCurrentMonitors)
+  const known = getKnownDisplays(useCurrentMonitors ? monitors : null)
   applyProfile(preserveWindowsBrightness ? withoutWindowsBrightness(known) : known, useTransition, transitionSpeed)
 
   // Brightness alone won't restore a ramp that an event cleared, since the
@@ -2436,6 +2457,7 @@ ipcMain.on('request-settings', (event) => {
 })
 
 ipcMain.on('reset-settings', () => {
+  cancelWindowsBrightnessSave()
   settings = Object.assign({}, defaultSettings)
   console.log("Resetting settings")
   lastKnownDisplays = {}
@@ -3515,6 +3537,7 @@ function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness
         id: monitor.id
       })
     } else if (monitor.type == "wmi") {
+      cancelWindowsBrightnessSave()
       ignoreBrightnessEvent = true // Don't listen for Windows brightness events
       monitor.brightness = level
       monitor.brightnessRaw = normalized
@@ -4103,11 +4126,13 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
     if(setting.name === "GUID_SESSION_DISPLAY_STATUS") {
       // Windows can report the display on again before reporting user input.
       sessionDisplayState = setting.data
+      if(sessionDisplayState !== 1) cancelWindowsBrightnessSave()
       if(sessionDisplayState === 0) displayWasOff = true
     } else if(setting.name === "GUID_SESSION_USER_PRESENCE") {
       if(!settings.useGuidPresenceEvent) return false;
       if(setting.data === 2) {
         // Idle
+        cancelWindowsBrightnessSave()
         if(!isWindowsUserIdle) {
           console.log("Windows session inactive.")
           displayWasOff = sessionDisplayState === 0
@@ -4137,10 +4162,11 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
       // Internal display brightness change
       if(!settings.useGuidBrightnessEvent) return false;
       if(!ignoreBrightnessEvent) {
+        const panels = []
         for(const hwid2 in monitors) {
           const monitor = monitors[hwid2]
-          // The slider drives the ramp on these, so the backlight isn't its value
-          if(monitor.type === "wmi" && !usesGammaSlider(monitor)) {
+          if(usesWindowsBrightness(monitor)) {
+            panels.push([hwid2, monitor.id])
             const normalized = normalizeBrightness(setting.data, true, monitor.min, monitor.max, monitor.calibration)
             monitor.brightness = normalized
             monitor.brightnessRaw = setting.data
@@ -4152,6 +4178,7 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
             }
           }
         }
+        scheduleWindowsBrightnessSave(panels, setting.data)
         setTrayPercent()
         sendToAllWindows('monitors-updated', monitors)
       }
@@ -5692,6 +5719,7 @@ function handleMetricsChange(type) {
 
 powerMonitor.on("suspend", () => {
   console.log("Event: suspend")
+  cancelWindowsBrightnessSave()
   recentlyWokeUp = true
   resumeRecoveryHandled = false
   if(recentlyWokeUpTimeout) {

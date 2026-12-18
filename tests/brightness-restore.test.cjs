@@ -10,17 +10,20 @@ const { traverseFast } = require('@babel/types')
 const source = fs.readFileSync(path.join(__dirname, '../src/electron.js'), 'utf8')
 const ast = parse(source, { allowReturnOutsideFunction: true })
 const names = [
-    'getKnownDisplays', 'updateKnownDisplays', 'setKnownBrightness', 'applyProfile',
+    'getKnownDisplays', 'updateKnownDisplays', 'saveKnownDisplays', 'setKnownBrightness', 'applyProfile',
+    'scheduleWindowsBrightnessSave', 'cancelWindowsBrightnessSave', 'usesWindowsBrightness',
     'handleMetricsChange', 'handleMonitorChange', 'idleCheckLong', 'startIdleCheckShort', 'idleCheckShort', 'getIdleSettingValue',
     'withoutWindowsBrightness', 'usesGammaSlider', 'canUseGammaRamp', 'usesExtendedMinimum',
     'updateBrightness', 'normalizeBrightness', 'applyLinkedFeatures'
 ]
 const functions = ast.program.body.filter(n => n.type === 'FunctionDeclaration' && names.includes(n.id.name))
+const saveState = ast.program.body.filter(n => n.type === 'VariableDeclaration'
+    && ['windowsBrightnessTimeout', 'KNOWN_DISPLAYS_SAVE_DELAY'].includes(n.declarations[0].id.name))
 traverseFast(ast, node => {
     if (node.type === 'CallExpression' && node.callee.property?.name === 'hookWindowMessage'
         && node.arguments[0].value === 0x218) functions.push(node)
 })
-const script = new vm.Script(functions.map(n => source.slice(n.start, n.end)).join('\n'))
+const script = new vm.Script([...saveState, ...functions].map(n => source.slice(n.start, n.end)).join('\n'))
 
 function displays(panel, external) {
     return {
@@ -72,6 +75,125 @@ function setup(t) {
     }
 }
 
+test('Windows key repeats update live immediately and save only the final level after three quiet seconds', async t => {
+    const { state, brightness, advance, saves, writes } = setup(t)
+    state.monitors.external.brightness = 10
+    brightness(80)
+    await advance(2000)
+    brightness(70)
+    await advance(2000)
+    brightness(60)
+    assert.equal(state.monitors.panel.brightness, 60)
+    await advance(2999)
+    assert.equal(state.lastKnownDisplays.panel.brightness, 90)
+    assert.equal(saves.length, 0)
+    await advance(1)
+    assert.equal(saves.length, 1)
+    assert.equal(saves[0].panel.brightness, 60)
+    assert.equal(saves[0].panel.brightnessRaw, 60)
+    assert.equal(saves[0].external.brightness, 40)
+    assert.equal(state.lastKnownDisplays.panel.brightness, 60)
+    assert.deepEqual(writes, [])
+})
+
+for (const [reason, change] of [
+    ['inactivity', ({ presence }) => { presence(2); presence(0) }],
+    ['dimming', ({ display }) => { display(2); display(1) }],
+    ['display power-off', ({ display }) => { display(0); display(1) }]
+]) {
+    test(reason + ' cancels a Windows save even if the session returns before the deadline', async t => {
+        const ctx = setup(t)
+        ctx.brightness(30)
+        await ctx.advance(13)
+        change(ctx)
+        await ctx.advance(3000)
+        assert.equal(ctx.saves.length, 0)
+        assert.equal(ctx.state.lastKnownDisplays.panel.brightness, 90)
+    })
+}
+
+test('a dim notification cannot cancel a pending external save or leak into it', async t => {
+    const { state, brightness, display, advance, saves } = setup(t)
+    state.updateBrightness('external', 55)
+    await advance(2995)
+    brightness(30)
+    await advance(5)
+    display(2)
+    await advance(3000)
+    assert.deepEqual(saves.map(s => [s.panel.brightness, s.external.brightness]), [[90, 55]])
+})
+
+test('a laptop key and an external edit keep independent save deadlines', async t => {
+    const { state, brightness, advance, saves } = setup(t)
+    brightness(60)
+    await advance(1000)
+    state.updateBrightness('external', 55)
+    await advance(2000)
+    assert.deepEqual(saves.map(s => [s.panel.brightness, s.external.brightness]), [[60, 40]])
+    await advance(1000)
+    assert.deepEqual(saves.map(s => [s.panel.brightness, s.external.brightness]), [[60, 40], [60, 55]])
+})
+
+test('a reconnect uses the level saved by Windows keys before any idle snapshot', async t => {
+    const { state, brightness, advance, writes } = setup(t)
+    brightness(70)
+    await advance(3000)
+    state.handleMonitorChange('win32')
+    await advance(5000)
+    assert.deepEqual(writes, [['panel', 70], ['external', 40]])
+})
+
+test('Windows backlight events leave gamma and SDR sliders alone', async t => {
+    const { state, brightness, advance, saves } = setup(t)
+    state.settings.gammaAsMainSliderDisplays = { panel: true }
+    state.monitors.panel.gammaBrightness = 80
+    brightness(60)
+    await advance(3000)
+    state.monitors.panel.hdr = 'active'
+    state.settings.sdrAsMainSliderDisplays = { panel: true }
+    brightness(50)
+    await advance(3000)
+    assert.equal(state.monitors.panel.brightness, 90)
+    assert.deepEqual(saves, [])
+})
+
+test('events received while inactive or dimmed do not start a save', async t => {
+    const { brightness, presence, display, advance, saves } = setup(t)
+    presence(2)
+    brightness(30)
+    presence(0)
+    await advance(3000)
+    display(2)
+    brightness(25)
+    display(1)
+    await advance(3000)
+    assert.deepEqual(saves, [])
+})
+
+test('a newer app slider change supersedes the pending Windows level and ignores the echo', async t => {
+    const { state, brightness, advance, saves } = setup(t)
+    brightness(60)
+    await advance(1000)
+    state.updateBrightness('panel', 75)
+    await advance(100)
+    brightness(60)
+    await advance(2899)
+    assert.equal(saves.length, 0)
+    await advance(1)
+    assert.deepEqual(saves.map(s => s.panel.brightness), [75])
+})
+
+test('an old Windows timer cannot save a different panel or a changed reading', async t => {
+    const { state, brightness, advance, saves } = setup(t)
+    brightness(60)
+    state.monitors.panel = displays(40, 10).panel
+    await advance(3000)
+    brightness(65)
+    state.monitors.panel.id = 'replacement'
+    await advance(3000)
+    assert.deepEqual(saves, [])
+})
+
 test('returning from Windows dimming keeps the panel level and restores DDC/CI', async t => {
     const { state, brightness, presence, display, advance, writes, saves } = setup(t)
     brightness(60)
@@ -105,9 +227,12 @@ test('a pending save and the idle snapshot exclude temporary Windows dimming', a
 })
 
 test('presence alone never sends a backlight write, even if key notifications were missed', async t => {
-    const { state, presence, advance, writes, saves } = setup(t)
+    const { state, brightness, presence, advance, writes, saves } = setup(t)
     state.settings.useGuidBrightnessEvent = false
     delete state.lastKnownDisplays.external
+    brightness(60)
+    await advance(3000)
+    assert.equal(state.monitors.panel.brightness, 90)
     presence(2)
     presence(0)
     await advance(7000)
