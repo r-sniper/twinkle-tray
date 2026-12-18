@@ -4135,7 +4135,7 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
         cancelWindowsBrightnessSave()
         if(!isWindowsUserIdle) {
           console.log("Windows session inactive.")
-          displayWasOff = sessionDisplayState === 0
+          if (!isUserIdle) displayWasOff = sessionDisplayState === 0
 
           // If we were about to do a hardware event, stop.
           if (handleChangeTimeout1) clearTimeout(handleChangeTimeout1);
@@ -5797,6 +5797,8 @@ function idleCheckLong() {
 }
 
 async function startIdleCheckShort() {
+  // Whichever idle detector starts first tracks power loss for both.
+  if (!isWindowsUserIdle) displayWasOff = sessionDisplayState === 0
   isUserIdle = true
   await updateKnownDisplays(true, true)
   preIdleMonitors = Object.assign({}, lastKnownDisplays)
@@ -5861,8 +5863,8 @@ function idleCheckShort() {
       console.log(`\x1b[36mUser no longer idle after ${lastIdleTime} seconds.\x1b[0m`)
       clearInterval(notIdleMonitor)
       notIdleMonitor = false
-      // Both passes should undo our own dimming, even after the idle flag resets.
-      const restoreOptions = { preserveWindowsBrightness: !userIdleDimmed }
+      // Both passes must undo app dimming or a backlight reset after power loss.
+      const restoreOptions = { preserveWindowsBrightness: !userIdleDimmed && !displayWasOff }
 
       // Different behavior depending on if idle dimming is on
       if (settings.detectIdleTimeEnabled) {

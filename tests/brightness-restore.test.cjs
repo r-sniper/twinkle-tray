@@ -272,6 +272,24 @@ test('both idle polling restores leave Windows brightness alone without app dimm
     assert.deepEqual(writes, [['external', 40], ['external', 40]])
 })
 
+test('polling restores the panel on both passes only for the idle period with a power cycle', async t => {
+    const { state, display, brightness, writes, advance } = setup(t)
+    state.settings.useGuidPresenceEvent = false
+    await state.startIdleCheckShort()
+    display(0)
+    display(1)
+    brightness(100)
+    state.idleCheckShort()
+    await advance(4000)
+    assert.deepEqual(writes, [['panel', 90], ['external', 40], ['panel', 90], ['external', 40]])
+
+    await state.startIdleCheckShort()
+    brightness(60)
+    state.idleCheckShort()
+    await advance(4000)
+    assert.deepEqual(writes.slice(4), [['external', 40], ['external', 40]])
+})
+
 test('with dimming disabled, polling takes one snapshot per idle period', async t => {
     const { state, brightness, advance, saves, writes } = setup(t)
     let seconds = 180
