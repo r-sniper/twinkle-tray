@@ -143,6 +143,24 @@ test('a reconnect uses the level saved by Windows keys before any idle snapshot'
     assert.deepEqual(writes, [['panel', 70], ['external', 40]])
 })
 
+test('inactivity before the idle snapshot retains the last settled panel level for a real wake', async t => {
+    const { state, brightness, presence, display, advance, saves, writes } = setup(t)
+    brightness(60)
+    await advance(3000)
+    presence(2)
+    await state.startIdleCheckShort()
+    assert.deepEqual(saves.map(s => s.panel.brightness), [60, 60])
+
+    brightness(30)
+    display(2)
+    display(0)
+    display(1)
+    presence(0)
+    await advance(7000)
+    const panelLevels = writes.filter(([id]) => id === 'panel').map(([, level]) => level)
+    assert.deepEqual([...new Set(panelLevels)], [60])
+})
+
 test('Windows backlight events leave gamma and SDR sliders alone', async t => {
     const { state, brightness, advance, saves } = setup(t)
     state.settings.gammaAsMainSliderDisplays = { panel: true }
