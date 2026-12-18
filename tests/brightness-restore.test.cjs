@@ -11,9 +11,9 @@ const source = fs.readFileSync(path.join(__dirname, '../src/electron.js'), 'utf8
 const ast = parse(source, { allowReturnOutsideFunction: true })
 const names = [
     'getKnownDisplays', 'updateKnownDisplays', 'saveKnownDisplays', 'setKnownBrightness', 'applyProfile',
-    'scheduleWindowsBrightnessSave', 'cancelWindowsBrightnessSave', 'usesWindowsBrightness',
+    'scheduleWindowsBrightnessSave', 'cancelWindowsBrightnessSave', 'waitingForDisplayRestore', 'finishDisplayWake',
     'handleMetricsChange', 'handleMonitorChange', 'idleCheckLong', 'startIdleCheckShort', 'idleCheckShort', 'getIdleSettingValue',
-    'withoutWindowsBrightness', 'usesGammaSlider', 'canUseGammaRamp', 'usesExtendedMinimum',
+    'usesWindowsBrightness', 'withoutWindowsBrightness', 'usesGammaSlider', 'canUseGammaRamp', 'usesExtendedMinimum',
     'updateBrightness', 'normalizeBrightness', 'applyLinkedFeatures'
 ]
 const functions = ast.program.body.filter(n => n.type === 'FunctionDeclaration' && names.includes(n.id.name))
@@ -63,11 +63,17 @@ function setup(t) {
     }
     script.runInNewContext(state)
     const event = (name, data) => onPower({ readUInt32LE: () => 32787 }, { readBigUInt64LE: () => ({ name, data }) })
+    const presence = value => event('GUID_SESSION_USER_PRESENCE', value)
+    const display = value => event('GUID_SESSION_DISPLAY_STATUS', value)
     return {
-        state, writes, saves,
+        state, writes, saves, presence, display,
         brightness: value => event('GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS', value),
-        presence: value => event('GUID_SESSION_USER_PRESENCE', value),
-        display: value => event('GUID_SESSION_DISPLAY_STATUS', value),
+        powerCycle() {
+            presence(2)
+            display(0)
+            display(1)
+            presence(0)
+        },
         advance: async ms => {
             t.mock.timers.tick(ms)
             await new Promise(setImmediate)
@@ -273,14 +279,15 @@ test('both idle polling restores leave Windows brightness alone without app dimm
 })
 
 test('polling restores the panel on both passes only for the idle period with a power cycle', async t => {
-    const { state, display, brightness, writes, advance } = setup(t)
+    const { state, powerCycle, brightness, writes, advance } = setup(t)
     state.settings.useGuidPresenceEvent = false
     await state.startIdleCheckShort()
-    display(0)
-    display(1)
+    powerCycle()
     brightness(100)
     state.idleCheckShort()
-    await advance(4000)
+    await advance(600)
+    brightness(100)
+    await advance(3400)
     assert.deepEqual(writes, [['panel', 90], ['external', 40], ['panel', 90], ['external', 40]])
 
     await state.startIdleCheckShort()
@@ -314,17 +321,72 @@ test('with dimming disabled, polling takes one snapshot per idle period', async 
 })
 
 test('a display that actually switched off still gets a full restore, once', async t => {
-    const { presence, display, advance, writes } = setup(t)
-    presence(2)
-    display(0)
-    display(1)
-    presence(0)
+    const { presence, powerCycle, advance, writes } = setup(t)
+    powerCycle()
     await advance(7000)
     assert.deepEqual(writes, [['panel', 90], ['external', 40]])
     presence(2)
     presence(0)
     await advance(7000)
     assert.deepEqual(writes.slice(2), [['external', 40]])
+})
+
+test('a wake reading cannot replace the saved panel level before the delayed restore', async t => {
+    const { state, powerCycle, brightness, advance, writes, saves } = setup(t)
+    powerCycle()
+    brightness(100)
+    assert.equal(state.monitors.panel.brightness, 100)
+    await advance(3000)
+    assert.equal(state.lastKnownDisplays.panel.brightness, 90)
+    assert.deepEqual(saves, [])
+    await advance(4000)
+    assert.deepEqual(writes, [['panel', 90], ['external', 40]])
+
+    await advance(500)
+    state.handleMetricsChange('display-metrics-changed')
+    brightness(65)
+    await advance(3000)
+    assert.equal(saves.at(-1).panel.brightness, 65)
+})
+
+test('a hardware refresh taking over a wake releases the panel for later saves', async t => {
+    const { state, powerCycle, brightness, advance, writes, saves } = setup(t)
+    state.handleMonitorChange('win32')
+    powerCycle()
+    await advance(4000)
+    state.handleMonitorChange('win32')
+    brightness(100)
+    await advance(3000)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(saves, [])
+    await advance(2000)
+    assert.deepEqual(writes, [['panel', 90], ['external', 40]])
+    await advance(500)
+    brightness(70)
+    await advance(3000)
+    assert.equal(saves.at(-1).panel.brightness, 70)
+})
+
+test('saving an external edit during wake preserves the panel restore target', async t => {
+    const { state, powerCycle, brightness, advance, writes, saves } = setup(t)
+    powerCycle()
+    brightness(100)
+    state.updateBrightness('external', 50)
+    await advance(3000)
+    assert.deepEqual(saves.map(s => [s.panel.brightness, s.external.brightness]), [[90, 50]])
+    await advance(4000)
+    assert.deepEqual(writes.slice(1), [['panel', 90], ['external', 50]])
+})
+
+test('a wake with auto-apply disabled still saves Windows changes', async t => {
+    const { state, powerCycle, brightness, advance, writes, saves } = setup(t)
+    state.settings.disableAutoApply = true
+    powerCycle()
+    brightness(65)
+    await advance(3000)
+    assert.equal(saves[0].panel.brightness, 65)
+    await advance(4000)
+    assert.deepEqual(writes, [])
 })
 
 test('Twinkle Tray idle dimming still restores the panel', async t => {

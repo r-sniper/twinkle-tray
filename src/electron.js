@@ -1724,6 +1724,8 @@ function shouldSkipDisplay(monitorOrHwid1, skipEventCheck = false) {
 
 function saveKnownDisplays(displays) {
   try {
+    // Another display's save can run before a dim notification or during wake.
+    if (windowsBrightnessTimeout || waitingForDisplayRestore()) displays = withoutWindowsBrightness(displays)
     lastKnownDisplays = getKnownDisplays(displays)
     fs.writeFileSync(knownDisplaysPath, JSON.stringify(lastKnownDisplays))
     console.log(`\x1b[36mSaved known displays!\x1b[0m`)
@@ -1740,11 +1742,7 @@ async function updateKnownDisplays(force = false, immediate = false) {
     cancelWindowsBrightnessSave()
     saveKnownDisplays(monitors)
   } else {
-    updateKnownDisplaysTimeout = setTimeout(() => {
-      // Another display's timer can expire between a brightness event and the
-      // following dim notification. Leave the pending panel to its own timer.
-      saveKnownDisplays(windowsBrightnessTimeout ? withoutWindowsBrightness(monitors) : monitors)
-    }, KNOWN_DISPLAYS_SAVE_DELAY)
+    updateKnownDisplaysTimeout = setTimeout(() => saveKnownDisplays(monitors), KNOWN_DISPLAYS_SAVE_DELAY)
   }
 }
 
@@ -1757,7 +1755,7 @@ function cancelWindowsBrightnessSave() {
 // Keep this timer separate so cancelling a dim never cancels an external edit.
 function scheduleWindowsBrightnessSave(panels, level) {
   cancelWindowsBrightnessSave()
-  if (!panels.length || isWindowsUserIdle || sessionDisplayState !== 1 || userIdleDimmed) return
+  if (!panels.length || isWindowsUserIdle || sessionDisplayState !== 1 || waitingForDisplayRestore()) return
 
   windowsBrightnessTimeout = setTimeout(() => {
     windowsBrightnessTimeout = null
@@ -1800,8 +1798,6 @@ function getKnownDisplays(current) {
 
   // Merge with existing displays
   if (current) {
-    // A pending save or idle snapshot can run while Windows has dimmed the
-    // panel. The brightness notification can arrive before the dim event.
     if (isWindowsUserIdle || sessionDisplayState !== 1) {
       current = withoutWindowsBrightness(current)
     }
@@ -4128,6 +4124,7 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
       sessionDisplayState = setting.data
       if(sessionDisplayState !== 1) cancelWindowsBrightnessSave()
       if(sessionDisplayState === 0) displayWasOff = true
+      if(sessionDisplayState === 1) finishDisplayWake()
     } else if(setting.name === "GUID_SESSION_USER_PRESENCE") {
       if(!settings.useGuidPresenceEvent) return false;
       if(setting.data === 2) {
@@ -4135,12 +4132,11 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
         cancelWindowsBrightnessSave()
         if(!isWindowsUserIdle) {
           console.log("Windows session inactive.")
-          if (!isUserIdle) displayWasOff = sessionDisplayState === 0
 
           // If we were about to do a hardware event, stop.
-          if (handleChangeTimeout1) clearTimeout(handleChangeTimeout1);
-          if (handleChangeTimeout2) clearTimeout(handleChangeTimeout2);
-          //if(!isUserIdle) startIdleCheckShort();
+          clearTimeout(handleChangeTimeout1)
+          clearTimeout(handleChangeTimeout2)
+          handleChangeTimeout1 = handleChangeTimeout2 = false
         }
         isWindowsUserIdle = true
       } else if(setting.data === 0) {
@@ -5573,6 +5569,7 @@ function handleMonitorChange(t, e, d) {
     }
 
     handleChangeTimeout2 = false
+    finishDisplayWake()
   }, parseInt(settings.hardwareRestoreSeconds || 5) * 1000)
 
   setTimeout(() => {
@@ -5670,6 +5667,7 @@ powerMonitor.on("resume", async () => {
     // sensors don't depend on it.
     await lightSensor.resume()
     resumeRecoveryInProgress = false
+    finishDisplayWake()
     clearRecentlyWokeUpLater()
   }
 })
@@ -5691,7 +5689,10 @@ function handleMetricsChange(type) {
   handleChangeTimeout1 = setTimeout(async () => {
 
     // if handleMonitorChange is going to run, we don't need to do anything
-    if(handleChangeTimeout2) return false;
+    if (handleChangeTimeout2) {
+      handleChangeTimeout1 = false
+      return
+    }
 
     // Do a quick check to ensure handles are all good
     await refreshMonitors(true, false, false, hasEnabledLinkedFeatures())
@@ -5709,6 +5710,7 @@ function handleMetricsChange(type) {
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments
 
     handleChangeTimeout1 = false
+    finishDisplayWake()
   }, parseInt(settings.idleRestoreSeconds || 7) * 1000)
 
   setTimeout(() => {
@@ -5774,6 +5776,18 @@ let isWindowsUserIdle = false // Idle detection as defined by Windows
 let sessionDisplayState = 1 // GUID_SESSION_DISPLAY_STATUS: 0 off, 1 on, 2 dimmed
 let displayWasOff = false
 
+// A powered-up panel may report its reset level before the saved level is applied.
+function waitingForDisplayRestore() {
+  return userIdleDimmed || (displayWasOff && !settings.disableAutoApply)
+}
+
+// Presence, polling and hardware refreshes can overlap on the same wake.
+function finishDisplayWake() {
+  if (sessionDisplayState !== 1 || isWindowsUserIdle || isUserIdle) return
+  if (handleChangeTimeout1 || handleChangeTimeout2 || resumeRecoveryInProgress) return
+  displayWasOff = false
+}
+
 let idleMonitor = setInterval(idleCheckLong, 5000)
 let notIdleMonitor
 let lastIdleTime = 0
@@ -5797,8 +5811,6 @@ function idleCheckLong() {
 }
 
 async function startIdleCheckShort() {
-  // Whichever idle detector starts first tracks power loss for both.
-  if (!isWindowsUserIdle) displayWasOff = sessionDisplayState === 0
   isUserIdle = true
   await updateKnownDisplays(true, true)
   preIdleMonitors = Object.assign({}, lastKnownDisplays)
@@ -5900,7 +5912,7 @@ function idleCheckShort() {
         }
 
         block.release()
-
+        finishDisplayWake()
       }, parseInt(settings.idleRestoreSeconds || 4) * 1000)
 
     }
