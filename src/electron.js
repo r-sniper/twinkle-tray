@@ -4151,7 +4151,7 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
           console.log("Windows session active.")
           if(monitorThreadStartDeferred) startMonitorThread();
           recentlyWokeUp = true
-          handleMetricsChange(displayWasOff ? "GUID_SESSION_DISPLAY_STATUS" : "GUID_SESSION_USER_PRESENCE")
+          handleMetricsChange("GUID_SESSION_USER_PRESENCE")
           if(!resumeRecoveryInProgress) clearRecentlyWokeUpLater()
         }
       }
@@ -5708,7 +5708,7 @@ function handleMetricsChange(type) {
       // controls the panel backlight, but external displays still need a restore.
       setKnownBrightness({
         useCurrentMonitors: isStartupGracePeriod,
-        preserveWindowsBrightness: !restore.includePanel
+        preserveWindowsBrightness: !restore.includePanel && !displayWasOff
       })
     }
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments
@@ -5882,19 +5882,20 @@ function idleCheckShort() {
       console.log(`\x1b[36mUser no longer idle after ${lastIdleTime} seconds.\x1b[0m`)
       clearInterval(notIdleMonitor)
       notIdleMonitor = false
-      // Both passes must undo app dimming or a backlight reset after power loss.
-      const restoreOptions = { preserveWindowsBrightness: !userIdleDimmed && !displayWasOff }
+      // App dimming ends before the second pass, but the screen can turn off between passes.
+      const wasDimmed = userIdleDimmed
+      const restore = () => setKnownBrightness({ preserveWindowsBrightness: !wasDimmed && !displayWasOff })
 
       // Different behavior depending on if idle dimming is on
       if (settings.detectIdleTimeEnabled) {
         // Always restore when dimmed
         const block = blockBadDisplays("idle:restore")
-        setKnownBrightness(restoreOptions)
+        restore()
         block.release()
       } else {
         // Not dimmed, try checking ToD first. sKB as backup.
         const foundEvent = applyCurrentAdjustmentEvent(true, true)
-        if (!foundEvent && !settings.disableAutoApply) setKnownBrightness(restoreOptions)
+        if (!foundEvent && !settings.disableAutoApply) restore()
       }
 
       idleMonitorBlock?.release?.()
@@ -5910,12 +5911,12 @@ function idleCheckShort() {
         // Similar logic to above
         if (settings.detectIdleTimeEnabled) {
           // Always restore when dimmed, then check ToD
-          setKnownBrightness(restoreOptions)
+          restore()
           applyCurrentAdjustmentEvent(true, false)
         } else {
           // Not dimmed, try checking ToD first. sKB as backup.
           const foundEvent = applyCurrentAdjustmentEvent(true, true)
-          if (!foundEvent && !settings.disableAutoApply) setKnownBrightness(restoreOptions)
+          if (!foundEvent && !settings.disableAutoApply) restore()
         }
 
         block.release()

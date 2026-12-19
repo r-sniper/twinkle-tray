@@ -331,6 +331,30 @@ test('a display that actually switched off still gets a full restore, once', asy
     assert.deepEqual(writes.slice(2), [['external', 40]])
 })
 
+test('screen-off during the presence delay upgrades the pending restore', async t => {
+    const { presence, display, brightness, advance, writes } = setup(t)
+    presence(2)
+    presence(0)
+    await advance(1000)
+    display(0)
+    display(1)
+    brightness(100)
+    await advance(6000)
+    assert.deepEqual(writes, [['panel', 90], ['external', 40]])
+})
+
+test('screen-off between idle polls restores the panel on the second pass', async t => {
+    const { state, display, brightness, advance, writes } = setup(t)
+    state.settings.useGuidPresenceEvent = false
+    await state.startIdleCheckShort()
+    state.idleCheckShort()
+    display(0)
+    display(1)
+    brightness(100)
+    await advance(4000)
+    assert.deepEqual(writes, [['external', 40], ['panel', 90], ['external', 40]])
+})
+
 test('a wake reading cannot replace the saved panel level before the delayed restore', async t => {
     const { state, powerCycle, brightness, advance, writes, saves } = setup(t)
     powerCycle()
