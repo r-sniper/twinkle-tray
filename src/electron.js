@@ -3537,8 +3537,8 @@ function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness
       ignoreBrightnessEvent = true // Don't listen for Windows brightness events
       monitor.brightness = level
       monitor.brightnessRaw = normalized
-      // Keep the app's target even if Windows reports a reset before the save.
-      if (displayWasOff && !userIdleDimmed) {
+      // Remember the app's target now. The disk save can run after screen-off.
+      if (!userIdleDimmed) {
         lastKnownDisplays = getKnownDisplays({ [monitor.key]: monitor })
       }
       if (!skipHardware) {

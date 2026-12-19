@@ -367,6 +367,24 @@ test('a hardware refresh taking over a wake releases the panel for later saves',
     assert.equal(saves.at(-1).panel.brightness, 70)
 })
 
+test('screen-off during the slider save delay keeps the explicit panel edit', async t => {
+    const { state, presence, display, brightness, advance, writes, saves } = setup(t)
+    state.setRecentlyInteracted(true)
+    state.updateBrightness('panel', 75)
+    await advance(1000)
+    presence(2)
+    display(0)
+    await advance(1999)
+    assert.deepEqual(saves, [])
+    await advance(1)
+    assert.equal(saves[0].panel.brightness, 75)
+    display(1)
+    presence(0)
+    brightness(100)
+    await advance(7000)
+    assert.deepEqual(writes, [['panel', 75], ['panel', 75], ['external', 40]])
+})
+
 test('a Twinkle Tray slider edit during wake becomes the restore target even after interaction expires', async t => {
     const { state, powerCycle, brightness, advance, writes, saves } = setup(t)
     powerCycle()
@@ -411,10 +429,11 @@ test('Twinkle Tray idle dimming still restores the panel', async t => {
     state.settings.detectIdleTimeEnabled = true
     await state.startIdleCheckShort()
     state.userIdleDimmed = true
-    state.monitors = displays(0, 0)
+    state.updateBrightness('panel', 0)
+    assert.equal(state.lastKnownDisplays.panel.brightness, 90)
     state.idleCheckShort()
     await advance(4000)
-    assert.deepEqual(writes, [['panel', 90], ['external', 40], ['panel', 90], ['external', 40]])
+    assert.deepEqual(writes, [['panel', 0], ['panel', 90], ['external', 40], ['panel', 90], ['external', 40]])
 })
 
 test('reconnecting displays outside startup still reapplies saved brightness', async t => {
