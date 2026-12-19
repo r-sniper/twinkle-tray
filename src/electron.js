@@ -5685,9 +5685,11 @@ function handleMetricsChange(type) {
 
   const block = blockBadDisplays("handleMetricsChange")
 
-  // Defer actions for a moment just in case of repeat events
+  // Resuming input can restart the timer while a full display restore is pending.
   clearTimeout(pendingMetricsRestore?.timer)
-  const restore = { includePanel: type !== "GUID_SESSION_USER_PRESENCE" }
+  const restore = {
+    includePanel: type !== "GUID_SESSION_USER_PRESENCE" || !!pendingMetricsRestore?.includePanel
+  }
   pendingMetricsRestore = restore
   restore.timer = setTimeout(async () => {
 

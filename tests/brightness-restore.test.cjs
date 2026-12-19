@@ -382,6 +382,24 @@ test('a full metrics restore protects the saved panel level without a power cycl
     assert.deepEqual(writes, [['panel', 90], ['external', 40]])
 })
 
+for (const event of ['wm_displaychange', 'display-metrics-changed']) {
+    test(`resuming input keeps the pending panel restore from ${event}`, async t => {
+        const { state, presence, brightness, advance, saves, writes } = setup(t)
+        presence(2)
+        state.handleMetricsChange(event)
+        await advance(1000)
+        presence(0)
+        brightness(100)
+        await advance(3000)
+        assert.equal(state.lastKnownDisplays.panel.brightness, 90)
+        assert.deepEqual(saves, [])
+        await advance(3000)
+        assert.deepEqual(writes, [])
+        await advance(1000)
+        assert.deepEqual(writes, [['panel', 90], ['external', 40]])
+    })
+}
+
 test('resume protects the saved level only when automatic refresh is enabled', async t => {
     const { state, brightness, saves, advance } = setup(t)
     state.resumeRecoveryInProgress = true
