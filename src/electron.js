@@ -5780,9 +5780,11 @@ let isWindowsUserIdle = false // Idle detection as defined by Windows
 let sessionDisplayState = 1 // GUID_SESSION_DISPLAY_STATUS: 0 off, 1 on, 2 dimmed
 let displayWasOff = false
 
-// A powered-up panel may report its reset level before the saved level is applied.
+// A waking or reconnecting panel may report its reset level before restoration.
 function waitingForDisplayRestore() {
-  return userIdleDimmed || (displayWasOff && !settings.disableAutoApply)
+  if (userIdleDimmed) return true
+  if (settings.disableAutoApply) return false
+  return displayWasOff || (handleChangeTimeout2 && !isStartupGracePeriod)
 }
 
 // Presence, polling and hardware refreshes can overlap on the same wake.

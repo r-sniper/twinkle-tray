@@ -437,10 +437,45 @@ test('Twinkle Tray idle dimming still restores the panel', async t => {
 })
 
 test('reconnecting displays outside startup still reapplies saved brightness', async t => {
-    const { state, writes, advance } = setup(t)
+    const { state, brightness, writes, saves, advance } = setup(t)
     state.handleMonitorChange('win32')
-    await advance(5000)
+    brightness(100)
+    await advance(3000)
+    assert.deepEqual(saves, [])
+    await advance(2000)
     assert.deepEqual(writes, [['panel', 90], ['external', 40]])
+})
+
+test('a reconnect keeps explicit panel edits and external saves while ignoring reset readings', async t => {
+    const { state, brightness, writes, saves, advance } = setup(t)
+    state.handleMonitorChange('win32')
+    state.updateBrightness('panel', 75)
+    state.updateBrightness('external', 50)
+    await advance(600)
+    brightness(100)
+    await advance(3000)
+    assert.deepEqual(saves.map(s => [s.panel.brightness, s.external.brightness]), [[75, 50]])
+    await advance(1400)
+    assert.deepEqual(writes.slice(2), [['panel', 75], ['external', 50]])
+})
+
+test('reconnects allow Windows saves during startup and with auto-apply off', async t => {
+    const { state, brightness, writes, saves, advance } = setup(t)
+    state.isStartupGracePeriod = true
+    state.handleMonitorChange('win32')
+    brightness(60)
+    await advance(3000)
+    assert.equal(saves[0].panel.brightness, 60)
+    await advance(2000)
+    assert.deepEqual(writes, [['panel', 60], ['external', 10]])
+    state.isStartupGracePeriod = false
+    state.settings.disableAutoApply = true
+    state.handleMonitorChange('win32')
+    await advance(600)
+    brightness(65)
+    await advance(4400)
+    assert.equal(saves.at(-1).panel.brightness, 65)
+    assert.equal(writes.length, 2)
 })
 
 test('presence restore keeps startup readings and respects disabled auto-apply', async t => {
