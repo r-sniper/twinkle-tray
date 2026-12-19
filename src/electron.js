@@ -4138,9 +4138,10 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
           console.log("Windows session inactive.")
 
           // If we were about to do a hardware event, stop.
-          clearTimeout(handleChangeTimeout1)
+          clearTimeout(pendingMetricsRestore?.timer)
           clearTimeout(handleChangeTimeout2)
-          handleChangeTimeout1 = handleChangeTimeout2 = false
+          pendingMetricsRestore = null
+          handleChangeTimeout2 = false
         }
         isWindowsUserIdle = true
       } else if(setting.data === 0) {
@@ -5532,7 +5533,7 @@ function handleAccentChange() {
 let skipFirstMonChange = false
 let isStartupGracePeriod = false
 let handleChangeTimeout0
-let handleChangeTimeout1
+let pendingMetricsRestore
 let handleChangeTimeout2
 function handleMonitorChange(t, e, d) {
   console.log(`Event: handleMonitorChange (${t})`);
@@ -5607,10 +5608,8 @@ powerMonitor.on("resume", async () => {
     clearTimeout(recentlyWokeUpTimeout)
     recentlyWokeUpTimeout = false
   }
-  if(handleChangeTimeout1) {
-    clearTimeout(handleChangeTimeout1)
-    handleChangeTimeout1 = false
-  }
+  clearTimeout(pendingMetricsRestore?.timer)
+  pendingMetricsRestore = null
   if(handleChangeTimeout2) {
     clearTimeout(handleChangeTimeout2)
     handleChangeTimeout2 = false
@@ -5687,19 +5686,20 @@ function handleMetricsChange(type) {
   const block = blockBadDisplays("handleMetricsChange")
 
   // Defer actions for a moment just in case of repeat events
-  if (handleChangeTimeout1) {
-    clearTimeout(handleChangeTimeout1)
-  }
-  handleChangeTimeout1 = setTimeout(async () => {
+  clearTimeout(pendingMetricsRestore?.timer)
+  const restore = { includePanel: type !== "GUID_SESSION_USER_PRESENCE" }
+  pendingMetricsRestore = restore
+  restore.timer = setTimeout(async () => {
 
     // if handleMonitorChange is going to run, we don't need to do anything
     if (handleChangeTimeout2) {
-      handleChangeTimeout1 = false
+      pendingMetricsRestore = null
       return
     }
 
     // Do a quick check to ensure handles are all good
     await refreshMonitors(true, false, false, hasEnabledLinkedFeatures())
+    if (pendingMetricsRestore !== restore) return
 
     // During startup grace period, use current monitor brightness instead of saved profile
     // This prevents overwriting brightness that was manually set before shutdown
@@ -5708,12 +5708,12 @@ function handleMetricsChange(type) {
       // controls the panel backlight, but external displays still need a restore.
       setKnownBrightness({
         useCurrentMonitors: isStartupGracePeriod,
-        preserveWindowsBrightness: type === "GUID_SESSION_USER_PRESENCE"
+        preserveWindowsBrightness: !restore.includePanel
       })
     }
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments
 
-    handleChangeTimeout1 = false
+    pendingMetricsRestore = null
     finishDisplayWake()
   }, parseInt(settings.idleRestoreSeconds || 7) * 1000)
 
@@ -5780,17 +5780,18 @@ let isWindowsUserIdle = false // Idle detection as defined by Windows
 let sessionDisplayState = 1 // GUID_SESSION_DISPLAY_STATUS: 0 off, 1 on, 2 dimmed
 let displayWasOff = false
 
-// A waking or reconnecting panel may report its reset level before restoration.
+// A panel may report its reset level before a full restore runs.
 function waitingForDisplayRestore() {
   if (userIdleDimmed) return true
   if (settings.disableAutoApply) return false
-  return displayWasOff || (handleChangeTimeout2 && !isStartupGracePeriod)
+  if (displayWasOff || (resumeRecoveryInProgress && !settings.disableAutoRefresh)) return true
+  return !isStartupGracePeriod && (handleChangeTimeout2 || pendingMetricsRestore?.includePanel)
 }
 
 // Presence, polling and hardware refreshes can overlap on the same wake.
 function finishDisplayWake() {
   if (sessionDisplayState !== 1 || isWindowsUserIdle || isUserIdle) return
-  if (handleChangeTimeout1 || handleChangeTimeout2 || resumeRecoveryInProgress) return
+  if (pendingMetricsRestore || handleChangeTimeout2 || resumeRecoveryInProgress) return
   displayWasOff = false
 }
 

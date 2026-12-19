@@ -51,7 +51,7 @@ function setup(t) {
         isWindowsUserIdle: false, isUserIdle: false, userIdleDimmed: false, monitorThreadStartDeferred: false,
         sessionDisplayState: 1, displayWasOff: false, ignoreBrightnessEvent: false, ignoreBrightnessEventTimeout: null,
         resumeRecoveryInProgress: false, hasRecentlyInteracted: false, isStartupGracePeriod: false,
-        handleChangeTimeout1: null, handleChangeTimeout2: null, updateKnownDisplaysTimeout: null, skipFirstMonChange: true,
+        pendingMetricsRestore: null, handleChangeTimeout2: null, updateKnownDisplaysTimeout: null, skipFirstMonChange: true,
         currentTransition: null, notIdleMonitor: null, idleMonitorBlock: null, lastIdleTime: 200,
         powerMonitor: { getSystemIdleTime: () => 0 }, applyCurrentAdjustmentEvent: () => false,
         setTimeout, clearTimeout, setInterval, clearInterval,
@@ -343,10 +343,45 @@ test('a wake reading cannot replace the saved panel level before the delayed res
     assert.deepEqual(writes, [['panel', 90], ['external', 40]])
 
     await advance(500)
-    state.handleMetricsChange('display-metrics-changed')
     brightness(65)
     await advance(3000)
     assert.equal(saves.at(-1).panel.brightness, 65)
+})
+
+test('a full metrics restore protects the saved panel level without a power cycle', async t => {
+    const { state, brightness, writes, saves, advance } = setup(t)
+    state.handleMetricsChange('wm_displaychange')
+    brightness(100)
+    await advance(3000)
+    assert.deepEqual(saves, [])
+    await advance(4000)
+    assert.deepEqual(writes, [['panel', 90], ['external', 40]])
+})
+
+test('resume protects the saved level only when automatic refresh is enabled', async t => {
+    const { state, brightness, saves, advance } = setup(t)
+    state.resumeRecoveryInProgress = true
+    brightness(100)
+    await advance(3000)
+    assert.deepEqual(saves, [])
+    state.settings.disableAutoRefresh = true
+    brightness(65)
+    await advance(3000)
+    assert.equal(saves[0].panel.brightness, 65)
+})
+
+test('an input-only restore still allows Windows keys to save immediately after a wake', async t => {
+    const { powerCycle, presence, brightness, saves, advance, writes } = setup(t)
+    powerCycle()
+    await advance(7000)
+    await advance(500)
+    presence(2)
+    presence(0)
+    brightness(65)
+    await advance(3000)
+    assert.equal(saves.at(-1).panel.brightness, 65)
+    await advance(4000)
+    assert.deepEqual(writes.slice(2), [['external', 40]])
 })
 
 test('a hardware refresh taking over a wake releases the panel for later saves', async t => {
